@@ -10189,6 +10189,17 @@ const determinarEstadoCuentaCaja = (pedidos = []) => {
 const FECHA_BASE_PEDIDOS_SQL = 'COALESCE(fecha_factura, fecha_cierre, fecha_creacion)';
 const FECHA_BASE_PEDIDOS_ALIAS_SQL = 'COALESCE(p.fecha_factura, p.fecha_cierre, p.fecha_creacion)';
 
+// Tope superior de la ventana de un cuadre al RECLAMAR ventas/pagos. Un cuadre
+// reclama todo lo pagado aún sin cierre de su caja, pero NO debe tragarse ventas
+// de un día de operación POSTERIOR al suyo cuando se registra tarde (p. ej. el
+// cuadre del 5-nov registrado el 6-nov no debe absorber una venta del 6-nov por
+// la tarde). Se permite una gracia para turnos que cruzan la medianoche (ventas
+// de madrugada): se reclama hasta las 06:00 del día siguiente a la fecha de
+// operación = 24h del día + 6h de gracia. Lo más nuevo queda sin cierre y lo
+// reclama el cuadre del día correcto. Sin límite inferior: así no se orfanan
+// ventas viejas pendientes (se siguen reclamando).
+const CIERRE_RECLAMO_GRACIA_HORAS = 24 + 6;
+
 const obtenerPedidosPendientesDeCierre = (fecha, negocioId, opcionesOrCallback, maybeCallback) => {
   let callback = maybeCallback;
   let opciones = {};
@@ -10203,6 +10214,8 @@ const obtenerPedidosPendientesDeCierre = (fecha, negocioId, opcionesOrCallback, 
 
   const soloPendientes = opciones?.soloPendientes !== false;
   const ignorarFecha = opciones?.ignorarFecha === true;
+  const hasta =
+    typeof opciones?.hasta === 'string' && opciones.hasta.trim() ? opciones.hasta : null;
   const filtros = ["estado = 'pagado'"];
   const params = [];
   const origenCaja = normalizarOrigenCaja(opciones?.origen_caja ?? opciones?.origen, 'caja');
@@ -10215,6 +10228,12 @@ const obtenerPedidosPendientesDeCierre = (fecha, negocioId, opcionesOrCallback, 
   filtros.push(construirFiltroOrigenCaja(origenCaja, params, 'origen_caja'));
   if (soloPendientes) {
     filtros.push('(cierre_id IS NULL)');
+  }
+  // Tope superior de la ventana del cuadre (ver CIERRE_RECLAMO_GRACIA_HORAS):
+  // no contar ventas de un día de operación posterior al del cierre.
+  if (hasta) {
+    filtros.push(`${FECHA_BASE_PEDIDOS_SQL} <= ?`);
+    params.push(hasta);
   }
 
   const sql = `
@@ -10519,11 +10538,15 @@ const calcularResumenCajaPorFecha = (
   const ignorarFecha = opciones?.ignorarFecha === true;
   const soloPendientes = ignorarFecha ? true : opciones?.soloPendientes !== false;
   const origenCaja = normalizarOrigenCaja(opciones?.origen_caja ?? opciones?.origen, 'caja');
+  // Tope superior opcional de la ventana (lo pasa el cierre de caja): acota
+  // ventas/pagos/salidas/abonos al día de operación + gracia de medianoche.
+  const hasta =
+    typeof opciones?.hasta === 'string' && opciones.hasta.trim() ? opciones.hasta : null;
 
   obtenerPedidosPendientesDeCierre(
     fecha,
     negocioId,
-    { soloPendientes, ignorarFecha, origen_caja: origenCaja },
+    { soloPendientes, ignorarFecha, origen_caja: origenCaja, hasta },
     (err, pedidos) => {
     if (err) {
       return callback(err);
@@ -10541,6 +10564,10 @@ const calcularResumenCajaPorFecha = (
       filtros.push(construirFiltroOrigenCaja(origenCaja, params, 'p.origen_caja'));
       if (soloPendientes) {
         filtros.push('p.cierre_id IS NULL');
+      }
+      if (hasta) {
+        filtros.push(`${FECHA_BASE_PEDIDOS_ALIAS_SQL} <= ?`);
+        params.push(hasta);
       }
       const sql = `
         SELECT SUM(d.cantidad * d.precio_unitario * (COALESCE(d.descuento_porcentaje, 0) / 100.0) + COALESCE(d.descuento_monto, 0)) AS total_descuento
@@ -10563,7 +10590,7 @@ const calcularResumenCajaPorFecha = (
         obtenerSalidasPorFecha(
           null,
           negocioId,
-          { ignorarFecha: true, desde: inicioTurno, origen_caja: origenCaja },
+          { ignorarFecha: true, desde: inicioTurno, hasta, origen_caja: origenCaja },
           hecho
         );
       });
@@ -10589,6 +10616,7 @@ const calcularResumenCajaPorFecha = (
         soloPendientes,
         ignorarFecha: true,
         desde: inicioTurno,
+        hasta,
         origen_caja: origenCaja,
       });
     };
@@ -10609,6 +10637,10 @@ const calcularResumenCajaPorFecha = (
         filtros.push(construirFiltroOrigenCaja(origenCaja, params, 'a.origen_caja'));
         if (soloPendientes) {
           filtros.push('a.cierre_id IS NULL');
+        }
+        if (hasta) {
+          filtros.push('a.fecha <= ?');
+          params.push(hasta);
         }
         const sql = `
           SELECT a.id, a.cliente_id, a.monto, a.metodo_pago, a.fecha, a.notas,
@@ -11350,11 +11382,25 @@ const registrarCierreCaja = async (payload, negocioId) => {
     ? Number(turnoAbierto.fondo_inicial) || 0
     : 0;
 
+  // Tope superior de la ventana de este cuadre (fecha de operación + gracia de
+  // cruce de medianoche). Se usa IDÉNTICO para (a) el resumen que calcula el
+  // efectivo esperado y (b) los UPDATE que sellan ventas/pagos con este cierre,
+  // para que lo que se cuenta y lo que se reclama sean el mismo conjunto. Se
+  // computa en UTC sobre la fecha naïve y se formatea naïve, para comparar sin
+  // desfase contra las columnas de fecha de la BD (que se guardan naïve).
+  const capHasta = (() => {
+    const [y, mo, d] = String(fechaOperacion).slice(0, 10).split('-').map(Number);
+    const dt = new Date(Date.UTC(y, (mo || 1) - 1, d || 1));
+    dt.setUTCHours(dt.getUTCHours() + CIERRE_RECLAMO_GRACIA_HORAS);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${dt.getUTCFullYear()}-${p(dt.getUTCMonth() + 1)}-${p(dt.getUTCDate())} ${p(dt.getUTCHours())}:${p(dt.getUTCMinutes())}:${p(dt.getUTCSeconds())}`;
+  })();
+
   const resumenDia = await new Promise((resolve, reject) => {
     calcularResumenCajaPorFecha(
       fechaOperacion,
       negocio,
-      { soloPendientes: true, ignorarFecha: true, origen_caja: origenCaja },
+      { soloPendientes: true, ignorarFecha: true, origen_caja: origenCaja, hasta: capHasta },
       (err, data) => {
         if (err) return reject(err);
         return resolve(data || {});
@@ -11400,6 +11446,7 @@ const registrarCierreCaja = async (payload, negocioId) => {
   if (cierreId) {
     const params = [cierreId, origenCaja, negocio];
     const filtroOrigen = construirFiltroOrigenCaja(origenCaja, params, 'origen_caja');
+    params.push(capHasta);
     await db.run(
       `UPDATE pedidos
          SET cierre_id = ?,
@@ -11407,30 +11454,35 @@ const registrarCierreCaja = async (payload, negocioId) => {
        WHERE estado = 'pagado'
          AND (cierre_id IS NULL)
          AND negocio_id = ?
-         AND ${filtroOrigen}`,
+         AND ${filtroOrigen}
+         AND ${FECHA_BASE_PEDIDOS_SQL} <= ?`,
       params
     );
 
     const paramsPagos = [cierreId, negocio];
     const filtroOrigenPagos = construirFiltroOrigenCaja(origenCaja, paramsPagos, 'origen_caja');
+    paramsPagos.push(capHasta);
     await db.run(
       `UPDATE pagos_cuenta
           SET cierre_id = ?
         WHERE cierre_id IS NULL
           AND negocio_id = ?
-          AND ${filtroOrigenPagos}`,
+          AND ${filtroOrigenPagos}
+          AND fecha_pago <= ?`,
       paramsPagos
     );
 
     const paramsFacturas = [cierreId, origenCaja, negocio];
     const filtroOrigenFacturas = construirFiltroOrigenCaja(origenCaja, paramsFacturas, 'origen_caja');
+    paramsFacturas.push(capHasta);
     await db.run(
       `UPDATE clientes_deudas
          SET cierre_id = ?,
              origen_caja = COALESCE(origen_caja, ?)
        WHERE cierre_id IS NULL
          AND negocio_id = ?
-         AND ${filtroOrigenFacturas}`,
+         AND ${filtroOrigenFacturas}
+         AND COALESCE(created_at, fecha) <= ?`,
       paramsFacturas
     );
 
@@ -11441,12 +11493,14 @@ const registrarCierreCaja = async (payload, negocioId) => {
     // funcionalidad quedaron en cierre_id = 0 (backfill), así que no se tocan.
     const paramsAbonos = [cierreId, negocio];
     const filtroOrigenAbonos = construirFiltroOrigenCaja(origenCaja, paramsAbonos, 'origen_caja');
+    paramsAbonos.push(capHasta);
     await db.run(
       `UPDATE clientes_abonos
           SET cierre_id = ?
         WHERE cierre_id IS NULL
           AND negocio_id = ?
-          AND ${filtroOrigenAbonos}`,
+          AND ${filtroOrigenAbonos}
+          AND fecha <= ?`,
       paramsAbonos
     );
 
@@ -11464,6 +11518,9 @@ const registrarCierreCaja = async (payload, negocioId) => {
       filtroTurnoGastos = ' AND s.created_at > ?';
       paramsGastos.push(inicioTurnoGastos);
     }
+    // Tope superior igual que el resumen de salidas: no reclamar salidas de un
+    // día de operación posterior al de este cierre (ver CIERRE_RECLAMO_GRACIA_HORAS).
+    paramsGastos.push(capHasta);
     await db.run(
       `UPDATE gastos g
           JOIN salidas_caja s ON s.id = g.referencia_id AND s.negocio_id = g.negocio_id
@@ -11471,7 +11528,8 @@ const registrarCierreCaja = async (payload, negocioId) => {
         WHERE g.cierre_id IS NULL
           AND g.negocio_id = ?
           AND g.referencia_tipo = 'SALIDA_CAJA'
-          AND ${filtroOrigenGastos}${filtroTurnoGastos}`,
+          AND ${filtroOrigenGastos}${filtroTurnoGastos}
+          AND s.created_at <= ?`,
       paramsGastos
     );
 
